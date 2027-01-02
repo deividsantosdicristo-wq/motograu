@@ -145,6 +145,76 @@ DECL_HOOKv(UpdateMatrices, void* hier)
     for (int i = 0; i < count; ++i) memcpy(ptr[i], saved[i], sizeof(saved[i])); // não acumula
 }
 
+// ---------- alavanca do grau ----------
+struct Rect { float x1, y1, x2, y2; };
+struct RGBA { uint8_t r, g, b, a; };
+static void  (*DrawRect)(const Rect&, const RGBA&);
+static void  (*TurnForce)(void* veh, V3 force, V3 point);
+static void*  rsGlobal;
+static float  levX, levY, levW, levH, maxAngle, force;
+static float  lever = 0, lastPitch = 0, sum = 0;
+static int    finger = -1;
+static bool   onScreen = false, controlling = false;
+
+static Rect LeverArea() { // posições em fração da tela
+    float sw = *(int*)((char*)rsGlobal + 8), sh = *(int*)((char*)rsGlobal + 12);
+    return { sw*levX, sh*levY, sw*levX + sh*levW, sh*levY + sh*levH };
+}
+static bool Riding(void*& veh) {
+    veh = FindPlayerVehicle(-1, false);
+    return veh && *(uintptr_t*)veh == vtBike;
+}
+
+DECL_HOOKv(HudDraw)
+{
+    HudDraw();
+    void* veh;
+    onScreen = Riding(veh);
+    if (!onScreen) { lever = 0; finger = -1; return; }
+    Rect a = LeverArea();
+    float w = a.x2 - a.x1, knob = w * .6f;
+    float y = a.y2 - knob - lever * (a.y2 - a.y1 - knob);
+    DrawRect({a.x1, a.y1, a.x2, a.y2}, {255,255,255,200});                 // borda
+    DrawRect({a.x1+5, a.y1+5, a.x2-5, a.y2-5}, {35,35,35,220});            // trilho
+    DrawRect({a.x1+w*.4f, y+knob*.5f, a.x2-w*.4f, a.y2-8}, {255,170,0,220});// nível
+    DrawRect({a.x1+3, y, a.x2-3, y+knob}, {245,245,245,255});              // botão
+}
+
+DECL_HOOKv(TouchEvent, int type, int id, int x, int y)  // 1 solta, 2 aperta, 3 arrasta
+{
+    if (onScreen) {
+        Rect a = LeverArea();
+        bool grab = type == 2 && finger < 0 && x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2;
+        if (grab) finger = id;
+        if (id == finger) {
+            if (type == 1) { finger = -1; lever = 0; }   // soltou: a moto desce
+            else lever = Clamp((a.y2 - y) / (a.y2 - a.y1), 0, 1);
+            return;                                      // o jogo não recebe este toque
+        }
+    }
+    TouchEvent(type, id, x, y);
+}
+
+DECL_HOOKv(BikeControl, void* bike)
+{
+    BikeControl(bike);
+    void* veh;
+    if (!Riding(veh) || veh != bike) return;
+    const float* m = *(const float**)((char*)bike + 0x18);
+    float dt = *pTimeStep;
+    if (!m || dt < .01f) return;
+    V3 fwd{m[4], m[5], m[6]};
+    float pitch = asinf(Clamp(fwd.z, -1, 1));
+    float rate = (pitch - lastPitch) / dt;
+    lastPitch = pitch;
+    if (lever < .03f) { sum = 0; controlling = false; return; }
+    if (!controlling) { controlling = true; return; }    // 1º quadro só mede
+    float want = lever * maxAngle * .0174532925f;
+    float err = Clamp((want - pitch) * .06f, -.03f, .03f) - Clamp(rate, -.1f, .1f);
+    sum = Clamp(sum + (want - pitch) * .002f * dt, -.02f, .04f);
+    TurnForce(bike, V3{0, 0, (err * .5f + sum) * force * dt}, Norm(fwd));
+}
+
 template<class T> static bool Sym(void* h, T& out, const char* name) {
     out = (T)aml->GetSym(h, name);
     if (!out) logger->Error("Simbolo nao encontrado: %s", name);
@@ -160,6 +230,12 @@ extern "C" void OnModLoad()
     adjUp    = cfg->Bind("AlturaMao", -0.12f, "Ajuste")->GetFloat();
     adjFwd   = cfg->Bind("FrenteMao", 0.0f, "Ajuste")->GetFloat();
     adjSide  = cfg->Bind("LarguraMao", 0.0f, "Ajuste")->GetFloat();
+    levX     = cfg->Bind("PosicaoX", 0.70f, "Alavanca")->GetFloat();
+    levY     = cfg->Bind("PosicaoY", 0.28f, "Alavanca")->GetFloat();
+    levW     = cfg->Bind("Largura", 0.13f, "Alavanca")->GetFloat();
+    levH     = cfg->Bind("Altura", 0.42f, "Alavanca")->GetFloat();
+    maxAngle = cfg->Bind("AnguloMaximo", 65.0f, "Alavanca")->GetFloat();
+    force    = cfg->Bind("Forca", 120.0f, "Alavanca")->GetFloat();
     cfg->Save();
     if (!on) return;
 
@@ -180,4 +256,17 @@ extern "C" void OnModLoad()
     vtBike = vt + 2 * sizeof(void*);
     HOOK(UpdateMatrices, upd);
     logger->Info("MaosGuidao carregado.");
+
+    // alavanca: se algo faltar, as mãos continuam funcionando
+    bool lev = Sym(h, DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    lev &= Sym(h, TurnForce, "_ZN9CPhysical14ApplyTurnForceE7CVectorS0_");
+    lev &= Sym(h, rsGlobal,  "RsGlobal");
+    void *hud = nullptr, *touch = nullptr, *ctrl = nullptr;
+    lev &= Sym(h, hud,   "_ZN4CHud4DrawEv");
+    lev &= Sym(h, touch, "_Z14AND_TouchEventiiii");
+    lev &= Sym(h, ctrl,  "_ZN5CBike14ProcessControlEv");
+    if (!lev) return;
+    HOOK(HudDraw, hud);
+    HOOK(TouchEvent, touch);
+    HOOK(BikeControl, ctrl);
 }
