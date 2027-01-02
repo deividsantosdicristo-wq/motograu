@@ -22,6 +22,7 @@ static float*     pTimeStep;
 static uint32_t*  pFrame;
 static uintptr_t  vtBike;
 static bool       cfgLog, cfgHands;
+static float      adjUp, adjFwd, adjSide;   // ajuste das mãos, em metros
 
 // matriz do RenderWare: direita, frente, cima e posição
 struct Mat { V3 r, f, u, p; };
@@ -63,7 +64,11 @@ static void Hands(Skel& s, const Mat& body, const Mat& car, const Mat& bar) {
 
     int spine = s.Find(B_SPINE1);
     V3 target[2];
-    for (int h = 0; h < 2; ++h) target[h] = InvPoint(body, Point(bar, grip[h]));
+    for (int h = 0; h < 2; ++h) {
+        float out = h == 0 ? -adjSide : adjSide;    // 0 = esquerda, 1 = direita
+        V3 adj = bar.u*adjUp + bar.f*adjFwd + bar.r*out;
+        target[h] = InvPoint(body, Point(bar, grip[h]) + adj);
+    }
 
     // se o braço não alcança, o tronco acompanha um pouco
     for (int it = 0; it < 6 && spine >= 0; ++it) {
@@ -152,6 +157,9 @@ extern "C" void OnModLoad()
     bool on  = cfg->Bind("Ativado", true, "Geral")->GetBool();
     cfgLog   = cfg->Bind("Log", false, "Geral")->GetBool();
     cfgHands = cfg->Bind("GirarMaos", true, "Geral")->GetBool();
+    adjUp    = cfg->Bind("AlturaMao", -0.12f, "Ajuste")->GetFloat();
+    adjFwd   = cfg->Bind("FrenteMao", 0.0f, "Ajuste")->GetFloat();
+    adjSide  = cfg->Bind("LarguraMao", 0.0f, "Ajuste")->GetFloat();
     cfg->Save();
     if (!on) return;
 
