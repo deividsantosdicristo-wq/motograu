@@ -207,7 +207,7 @@ extern "C" void OnModLoad()
     cfgHands = cfg->Bind("GirarMaos", true, "Geral")->GetBool();
     gripW    = cfg->Bind("PegadaLargura", 0.30f, "Maos")->GetFloat();
     gripF    = cfg->Bind("PegadaFrente", -0.06f, "Maos")->GetFloat();
-    gripU    = cfg->Bind("PegadaAltura", 0.03f, "Maos")->GetFloat();
+    gripU    = cfg->Bind("PegadaAlturaNova", 0.26f, "Maos")->GetFloat();
     levX     = cfg->Bind("PosicaoX", 0.70f, "Alavanca")->GetFloat();
     levY     = cfg->Bind("PosicaoY", 0.28f, "Alavanca")->GetFloat();
     levW     = cfg->Bind("Largura", 0.13f, "Alavanca")->GetFloat();
