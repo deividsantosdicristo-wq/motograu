@@ -143,12 +143,58 @@ static bool Riding(void*& veh) {
     return veh && *(uintptr_t*)veh == vtBike;
 }
 
+// ---------- ajuste das mãos na tela ----------
+static bool menu = false;
+static ConfigEntry *cfgW, *cfgF, *cfgU;
+
+// coluna 0 = menos, 1 = mais; linha 0 = altura, 1 = frente, 2 = largura; linha -1 = abrir/fechar
+static Rect Button(int col, int row) {
+    float sw = *(int*)((char*)rsGlobal + 8), sh = *(int*)((char*)rsGlobal + 12);
+    float b = sh * .11f, x = sw*.20f + col*b*1.15f, y = sh*.34f + row*b*1.15f;
+    return { x, y, x + b, y + b };
+}
+static bool Inside(const Rect& a, int x, int y) { return x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2; }
+static void Bar(const Rect& a, bool plus) {      // desenha o sinal de - ou +
+    float w = a.x2 - a.x1, cx = (a.x1 + a.x2)*.5f, cy = (a.y1 + a.y2)*.5f;
+    DrawRect({cx - w*.3f, cy - w*.06f, cx + w*.3f, cy + w*.06f}, {255,255,255,255});
+    if (plus) DrawRect({cx - w*.06f, cy - w*.3f, cx + w*.06f, cy + w*.3f}, {255,255,255,255});
+}
+static void DrawMenu() {
+    const RGBA color[3] = { {40,160,60,230}, {40,100,220,230}, {230,130,20,230} };
+    Rect t = Button(0, -1);
+    DrawRect(t, menu ? RGBA{200,40,40,230} : RGBA{30,30,30,180});
+    Bar(t, !menu);
+    if (!menu) return;
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 2; ++col) {
+            Rect a = Button(col, row);
+            DrawRect(a, color[row]);
+            Bar(a, col == 1);
+        }
+}
+static bool TapMenu(int x, int y) {
+    if (Inside(Button(0, -1), x, y)) { menu = !menu; return true; }
+    if (!menu) return false;
+    float* val[3] = { &gripU, &gripF, &gripW };
+    ConfigEntry* entry[3] = { cfgU, cfgF, cfgW };
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 2; ++col)
+            if (Inside(Button(col, row), x, y)) {
+                *val[row] = Clamp(*val[row] + (col ? .02f : -.02f), -.6f, .6f);
+                entry[row]->SetFloat(*val[row]);
+                cfg->Save();
+                return true;
+            }
+    return false;
+}
+
 DECL_HOOKv(HudDraw)
 {
     HudDraw();
     void* veh;
     onScreen = Riding(veh);
     if (!onScreen) { lever = 0; finger = -1; return; }
+    DrawMenu();
     Rect a = LeverArea();
     float w = a.x2 - a.x1, knob = w * .6f;
     float y = a.y2 - knob - lever * (a.y2 - a.y1 - knob);
@@ -160,6 +206,9 @@ DECL_HOOKv(HudDraw)
 
 DECL_HOOKv(TouchEvent, int type, int id, int x, int y)  // 1 solta, 2 aperta, 3 arrasta
 {
+    static int tapped = -1;     // dedo que tocou num botão de ajuste
+    if (id == tapped) { if (type == 1) tapped = -1; return; }
+    if (onScreen && type == 2 && TapMenu(x, y)) { tapped = id; return; }
     if (onScreen) {
         Rect a = LeverArea();
         bool grab = type == 2 && finger < 0 && x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2;
@@ -205,9 +254,12 @@ extern "C" void OnModLoad()
     bool on  = cfg->Bind("Ativado", true, "Geral")->GetBool();
     cfgLog   = cfg->Bind("Log", false, "Geral")->GetBool();
     cfgHands = cfg->Bind("GirarMaos", true, "Geral")->GetBool();
-    gripW    = cfg->Bind("PegadaLargura", 0.30f, "Maos")->GetFloat();
-    gripF    = cfg->Bind("PegadaFrente", -0.06f, "Maos")->GetFloat();
-    gripU    = cfg->Bind("PegadaAlturaNova", 0.26f, "Maos")->GetFloat();
+    cfgW = cfg->Bind("PegadaLargura", 0.30f, "Maos");
+    gripW = cfgW->GetFloat();
+    cfgF = cfg->Bind("PegadaFrente", -0.06f, "Maos");
+    gripF = cfgF->GetFloat();
+    cfgU = cfg->Bind("PegadaAlturaNova", 0.26f, "Maos");
+    gripU = cfgU->GetFloat();
     levX     = cfg->Bind("PosicaoX", 0.70f, "Alavanca")->GetFloat();
     levY     = cfg->Bind("PosicaoY", 0.28f, "Alavanca")->GetFloat();
     levW     = cfg->Bind("Largura", 0.13f, "Alavanca")->GetFloat();
