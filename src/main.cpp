@@ -1,4 +1,4 @@
-// MotoGrau - animações procedurais de moto (AML, GTA SA 2.10 arm64)
+// MaosGuidao - os braços seguem o guidão o tempo todo (AML, GTA SA 2.10 arm64)
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <mod/config.h>
@@ -6,104 +6,111 @@
 #include <string.h>
 #include "pose.h"
 
-MYMODCFG(com.motograu.sa, MotoGrau, 1.0, MotoGrau)
+MYMODCFG(com.maosguidao.sa, MaosGuidao, 1.0, MaosGuidao)
 NEEDGAME(com.rockstargames.gtasa)
 
 struct FrameData { uint32_t flags; float bonePos[3]; float* iframe; uint32_t nodeId; };
 struct NodeInfo  { int id, index, flags; void* frame; };
 
-static void*     (*FindPlayerPed)(int);
-static void*     (*FindPlayerVehicle)(int, bool);
-static void*     (*GetHierarchy)(void* clump);
-static FrameData*(*FindBone)(void* clump, unsigned int id);
-static float*    pTimeStep;
-static uint32_t* pFrame;
-static uintptr_t vtBike;
+static void*      (*FindPlayerPed)(int);
+static void*      (*FindPlayerVehicle)(int, bool);
+static void*      (*GetHierarchy)(void* clump);
+static FrameData* (*FindBone)(void* clump, unsigned int id);
+static void*      (*FrameByName)(void* clump, const char* name);
+static float*     (*GetLTM)(void* frame);
+static float*     pTimeStep;
+static uint32_t*  pFrame;
+static uintptr_t  vtBike;
+static bool       cfgLog, cfgHands;
 
-static bool  cfgOn, cfgConj, cfgTestGrau, cfgLog, cfgHang;
-static float kSpeed, kAccel, kBrake, kTurn, kBob, kSmooth, grauStart, grauFull, hiSpeed;
-static Tune  tune;
-
-static Ride  ride;
-static bool  havePrev = false, broken = false;
-static V3    prevPos, vel;
-static float prevYaw, accel, yawRate, vAccel, hangSide = 1, hangT = 1, prevAngle, airTime, clockS;
-static uint32_t lastFrame = 0xFFFFFFFF;
-
-static float Approach(float cur, float target, float speed, float dt) {
-    return cur + (target - cur) * (1.f - expf(-speed * dt));
+// matriz do RenderWare: direita, frente, cima e posição
+struct Mat { V3 r, f, u, p; };
+static Mat Read(const float* m) {
+    return { Norm({m[0],m[1],m[2]}), Norm({m[4],m[5],m[6]}), Norm({m[8],m[9],m[10]}), {m[12],m[13],m[14]} };
 }
-static void ResetState() { havePrev = false; ride = Ride(); vel = {0,0,0}; accel = yawRate = vAccel = 0; airTime = 0; }
+static V3 Dir(const Mat& m, V3 v)     { return m.r*v.x + m.f*v.y + m.u*v.z; }
+static V3 Point(const Mat& m, V3 v)   { return Dir(m, v) + m.p; }
+static V3 InvDir(const Mat& m, V3 v)  { return { Dot(v,m.r), Dot(v,m.f), Dot(v,m.u) }; }
+static V3 InvPoint(const Mat& m, V3 v){ return InvDir(m, v - m.p); }
 
-static void Telemetry(const float* m, float dt) {
-    V3 fwd{m[4], m[5], m[6]}, pos{m[12], m[13], m[14]};
-    float yaw = atan2f(-fwd.x, fwd.y);
-    if (!havePrev || Len(pos - prevPos) > 120.f * dt + 2.f) { // entrou na moto ou teleporte
-        ResetState(); havePrev = true; prevPos = pos; prevYaw = yaw; return;
+// calibração: onde cada mão fica no guidão
+static void*    curVeh = nullptr;
+static float    onBike = 0;
+static int      samples = 0;
+static uint32_t lastFrame = 0xFFFFFFFF;
+static V3       grip[2];
+static Q        handQ[2];
+static void Reset(void* veh) { curVeh = veh; onBike = 0; samples = 0; }
+
+static void Hands(Skel& s, const Mat& body, const Mat& car, const Mat& bar) {
+    const int ids[2][3] = { {B_LARM, B_LFORE, B_LHAND}, {B_RARM, B_RFORE, B_RHAND} };
+    V3 barRight = InvDir(car, bar.r);
+    float steer = atan2f(barRight.y, barRight.x);   // 0 = guidão reto
+
+    if (samples < 20) { // grava a pegada com o guidão reto
+        if (onBike < 1.f || fabsf(steer) > .04f) return;
+        for (int h = 0; h < 2; ++h) {
+            int hand = s.Find(ids[h][2]);
+            if (hand < 0) return;
+            V3 local = InvPoint(bar, Point(body, s.gp[hand]));
+            if (Len(local) > .9f) return;           // mão longe do guidão: espera
+            grip[h] = samples ? grip[h] + (local - grip[h]) * (1.f/(samples+1)) : local;
+            handQ[h] = s.gq[hand];
+        }
+        if (++samples == 20 && cfgLog) logger->Info("Guidao calibrado.");
+        return;
     }
-    V3 raw = (pos - prevPos) * (1.f/dt);
-    V3 old = vel;
-    vel = { Approach(vel.x, raw.x, 12, dt), Approach(vel.y, raw.y, 12, dt), Approach(vel.z, raw.z, 12, dt) };
-    V3 flat = Norm({fwd.x, fwd.y, 0});
-    float spd = Dot(vel, flat);                       // m/s, negativo de ré
-    accel  = Approach(accel, (spd - Dot(old, flat))/dt, 6, dt);
-    vAccel = Approach(vAccel, (vel.z - old.z)/dt, 8, dt);
-    float dy = remainderf(yaw - prevYaw, 6.2831853f);
-    yawRate = Approach(yawRate, dy/dt, 8, dt);        // + = esquerda
-    prevPos = pos; prevYaw = yaw;
 
-    float pitch = asinf(Clamp(fwd.z, -1, 1)) * 57.29578f;
-    float hs = sqrtf(vel.x*vel.x + vel.y*vel.y);
-    float slope = hs > 3 ? atan2f(vel.z, hs) * 57.29578f * (spd < 0 ? -1.f : 1.f) : 0;
-    bool air = vAccel < -6.f;
-    airTime = air ? airTime + dt : 0;
-    float angle = airTime > .15f ? 0 : pitch - slope; // ignora ladeira e salto
+    int spine = s.Find(B_SPINE1);
+    V3 target[2];
+    for (int h = 0; h < 2; ++h) target[h] = InvPoint(body, Point(bar, grip[h]));
 
-    float kmh = fabsf(spd) * 3.6f;
-    float target = kSpeed * Smooth(20, hiSpeed, kmh)
-                 + Clamp( accel * kAccel, 0, 14)       // acelerando: frente
-                 - Clamp(-accel * kBrake, 0, 24);      // freando: trás
-    float turn = -yawRate * kmh * .25f * kTurn;        // + = direita
-    float grau = Smooth(grauStart, grauFull, angle);
-    if (cfgTestGrau) grau = 1;
+    // se o braço não alcança, o tronco acompanha um pouco
+    for (int it = 0; it < 6 && spine >= 0; ++it) {
+        for (int h = 0; h < 2; ++h) {
+            int a = s.Find(ids[h][0]), b = s.Find(ids[h][1]), c = s.Find(ids[h][2]);
+            if (a < 0 || b < 0 || c < 0) return;
+            float reach = (Len(s.gp[b]-s.gp[a]) + Len(s.gp[c]-s.gp[b])) * .98f;
+            float over = Len(target[h] - s.gp[a]) - reach;
+            if (over <= .002f) continue;
+            V3 arm = s.gp[a] - s.gp[spine];
+            V3 axis = Cross(arm, target[h] - s.gp[a]);
+            if (Len(axis) < 1e-5f || Len(arm) < 1e-3f) continue;
+            s.Turn(spine, Axis(axis, Clamp(over / Len(arm), 0, .15f)));
+        }
+    }
 
-    if (prevAngle > grauStart + 8 && angle < grauStart && !air) ride.land = 1; // aterrissou
-    prevAngle = angle;
-
-    if (cfgHang && fabsf(yawRate) > .18f) hangSide = yawRate > 0 ? -1.f : 1.f;
-    hangT = Approach(hangT, cfgHang ? hangSide : 0, 3.5f, dt);
-
-    clockS += dt;
-    ride.fwd  = Approach(ride.fwd,  target * (1 - grau), kSmooth, dt);
-    ride.side = Approach(ride.side, Clamp(turn, -22, 22), kSmooth, dt);
-    ride.grau = Approach(ride.grau, grau, kSmooth * .8f, dt);
-    ride.hang = hangT;
-    ride.land = Approach(ride.land, 0, 5, dt);
-    ride.bob  = sinf(clockS * 5.3f) * kBob * (ride.grau + .25f * Smooth(30, hiSpeed, kmh));
-
-    if (cfgLog && pFrame && (*pFrame % 60) == 0)
-        logger->Info("km/h=%.0f angulo=%.1f grau=%.2f acel=%.1f curva=%.2f", kmh, angle, ride.grau, accel, yawRate);
+    for (int h = 0; h < 2; ++h) {
+        int a = s.Find(ids[h][0]), b = s.Find(ids[h][1]), c = s.Find(ids[h][2]);
+        if (a < 0 || b < 0 || c < 0) return;
+        s.IK(a, b, c, target[h]);
+        if (cfgHands) { // a mão gira junto com o guidão
+            Q want = Mul(Axis({0,0,1}, steer), handQ[h]);
+            s.Turn(c, NormQ(Mul(want, Inv(s.gq[c]))));
+        }
+    }
 }
 
 DECL_HOOKv(UpdateMatrices, void* hier)
 {
-    void* ped = broken ? nullptr : FindPlayerPed(-1);
+    void* ped = FindPlayerPed(-1);
     void* clump = ped ? *(void**)((char*)ped + 0x20) : nullptr;
     if (!clump || GetHierarchy(clump) != hier) { UpdateMatrices(hier); return; }
 
     void* veh = FindPlayerVehicle(-1, false);
-    const float* m = *(const float**)((char*)ped + 0x18);
-    if (!veh || !m || *(uintptr_t*)veh != vtBike) { ResetState(); UpdateMatrices(hier); return; }
+    if (!veh || *(uintptr_t*)veh != vtBike) { Reset(nullptr); UpdateMatrices(hier); return; }
+    if (veh != curVeh) Reset(veh);
 
-    float dt = *pTimeStep / 50.f;
-    if (*pFrame != lastFrame && dt > 1e-4f) { lastFrame = *pFrame; Telemetry(m, Clamp(dt, .001f, .1f)); }
+    if (*pFrame != lastFrame) { lastFrame = *pFrame; onBike += Clamp(*pTimeStep / 50.f, 0, .1f); }
 
+    void* vclump = *(void**)((char*)veh + 0x20);
+    void* bar = vclump ? FrameByName(vclump, "handlebars") : nullptr;
+    if (vclump && !bar) bar = FrameByName(vclump, "forks_front");
+    void* root  = vclump ? *(void**)((char*)vclump + 8) : nullptr;
+    void* pedFr = *(void**)((char*)clump + 8);
     int count = *(int*)((char*)hier + 4);
     const NodeInfo* nodes = *(NodeInfo**)((char*)hier + 24);
-    if (count < 20 || count > MAXN || !nodes) {
-        broken = true; logger->Error("Esqueleto inesperado (%d ossos). Mod desativado.", count);
-        UpdateMatrices(hier); return;
-    }
+    if (!bar || !root || !pedFr || count < 20 || count > MAXN || !nodes) { UpdateMatrices(hier); return; }
 
     static Skel s; float* ptr[MAXN]; float saved[MAXN][7]; int stack[MAXN]; int top = 0, parent = -1;
     s.n = count;
@@ -112,33 +119,26 @@ DECL_HOOKv(UpdateMatrices, void* hier)
         if (!fd || !fd->iframe) { UpdateMatrices(hier); return; }
         float* f = ptr[i] = fd->iframe;
         float len = f[0]*f[0] + f[1]*f[1] + f[2]*f[2] + f[3]*f[3];
-        if (!(len > .8f && len < 1.2f)) {
-            broken = true; logger->Error("Quaternion invalido no osso %d. Mod desativado.", nodes[i].id);
-            UpdateMatrices(hier); return;
-        }
+        if (!(len > .8f && len < 1.2f)) { UpdateMatrices(hier); return; }
         memcpy(saved[i], f, sizeof(saved[i]));
         s.id[i] = nodes[i].id; s.parent[i] = parent;
-        s.q[i] = { f[0], f[1], f[2], f[3] }; if (cfgConj) s.q[i] = Inv(s.q[i]);
+        s.q[i] = { f[0], f[1], f[2], f[3] };
         s.t[i] = { f[4], f[5], f[6] };
-        // pilha push/pop do RenderWare (1 = pop, 2 = push)
         if (nodes[i].flags & 2) stack[top++] = parent;
         parent = i;
         if (nodes[i].flags & 1) parent = top > 0 ? stack[--top] : -1;
     }
+    s.FK();
 
-    ApplyPose(s, ride, tune);
+    Hands(s, Read(GetLTM(pedFr)), Read(GetLTM(root)), Read(GetLTM(bar)));
 
     for (int i = 0; i < count; ++i) {
-        Q q = cfgConj ? Inv(s.q[i]) : s.q[i];
-        float out[7] = { q.x, q.y, q.z, q.w, s.t[i].x, s.t[i].y, s.t[i].z };
+        float out[4] = { s.q[i].x, s.q[i].y, s.q[i].z, s.q[i].w };
         memcpy(ptr[i], out, sizeof(out));
     }
     UpdateMatrices(hier);
     for (int i = 0; i < count; ++i) memcpy(ptr[i], saved[i], sizeof(saved[i])); // não acumula
 }
-
-static float F(const char* k, float def, const char* sec) { return cfg->Bind(k, def, sec)->GetFloat(); }
-static bool  B(const char* k, bool def, const char* sec)  { return cfg->Bind(k, def, sec)->GetBool(); }
 
 template<class T> static bool Sym(void* h, T& out, const char* name) {
     out = (T)aml->GetSym(h, name);
@@ -148,31 +148,12 @@ template<class T> static bool Sym(void* h, T& out, const char* name) {
 
 extern "C" void OnModLoad()
 {
-    logger->SetTag("MotoGrau");
-    cfgOn       = B("Ativado", true, "Geral");
-    cfgLog      = B("Log", false, "Geral");
-    cfgTestGrau = B("TesteGrau", false, "Geral");
-    cfgConj     = B("InverterRotacoes", false, "Geral");
-    kSpeed      = F("InclinacaoVelocidade", 20, "Intensidade");
-    hiSpeed     = F("VelocidadeAlta", 120, "Intensidade");
-    kAccel      = F("Aceleracao", 1.4f, "Intensidade");
-    kBrake      = F("Freio", 1.8f, "Intensidade");
-    kTurn       = F("Curva", 1.0f, "Intensidade");
-    kBob        = F("Equilibrio", 2.0f, "Intensidade");
-    kSmooth     = F("Suavidade", 7, "Intensidade");
-    cfgHang     = B("PendurarDeLado", true, "Grau");
-    grauStart   = F("AnguloInicio", 12, "Grau");
-    grauFull    = F("AnguloTotal", 40, "Grau");
-    tune.grauBack  = F("TroncoParaTras", 30, "Grau");
-    tune.grauRoll  = F("TroncoDeLado", 22, "Grau");
-    tune.hangShift = F("QuadrilDeLado", .22f, "Grau");
-    tune.hangDrop  = F("QuadrilAbaixo", .08f, "Grau");
-    tune.hangBack  = F("QuadrilAtras", .12f, "Grau");
-    tune.legLift   = F("LevantarPerna", .28f, "Grau");
+    logger->SetTag("MaosGuidao");
+    bool on  = cfg->Bind("Ativado", true, "Geral")->GetBool();
+    cfgLog   = cfg->Bind("Log", false, "Geral")->GetBool();
+    cfgHands = cfg->Bind("GirarMaos", true, "Geral")->GetBool();
     cfg->Save();
-    if (grauFull <= grauStart) grauFull = grauStart + 1;
-    if (hiSpeed <= 21) hiSpeed = 21;
-    if (!cfgOn) return;
+    if (!on) return;
 
     void* h = aml->GetLibHandle("libGTASA.so");
     if (!h) { logger->Error("libGTASA.so nao encontrada"); return; }
@@ -181,6 +162,8 @@ extern "C" void OnModLoad()
     ok &= Sym(h, FindPlayerVehicle, "_Z17FindPlayerVehicleib");
     ok &= Sym(h, GetHierarchy,      "_Z29GetAnimHierarchyFromSkinClumpP7RpClump");
     ok &= Sym(h, FindBone,          "_Z24RpAnimBlendClumpFindBoneP7RpClumpj");
+    ok &= Sym(h, FrameByName,       "_ZN15CClumpModelInfo16GetFrameFromNameEP7RpClumpPKc");
+    ok &= Sym(h, GetLTM,            "_Z13RwFrameGetLTMP7RwFrame");
     ok &= Sym(h, pTimeStep,         "_ZN6CTimer12ms_fTimeStepE");
     ok &= Sym(h, pFrame,            "_ZN6CTimer14m_FrameCounterE");
     ok &= Sym(h, vt,                "_ZTV5CBike");
@@ -188,5 +171,5 @@ extern "C" void OnModLoad()
     if (!ok) { logger->Error("Versao incompativel: nenhum hook instalado."); return; }
     vtBike = vt + 2 * sizeof(void*);
     HOOK(UpdateMatrices, upd);
-    logger->Info("MotoGrau carregado.");
+    logger->Info("MaosGuidao carregado.");
 }
