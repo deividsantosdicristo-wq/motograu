@@ -22,7 +22,6 @@ static float*     pTimeStep;
 static uint32_t*  pFrame;
 static uintptr_t  vtBike;
 static bool       cfgLog, cfgHands;
-static float      adjUp, adjFwd, adjSide;   // ajuste das mãos, em metros
 
 // matriz do RenderWare: direita, frente, cima e posição
 struct Mat { V3 r, f, u, p; };
@@ -34,40 +33,22 @@ static V3 Point(const Mat& m, V3 v)   { return Dir(m, v) + m.p; }
 static V3 InvDir(const Mat& m, V3 v)  { return { Dot(v,m.r), Dot(v,m.f), Dot(v,m.u) }; }
 static V3 InvPoint(const Mat& m, V3 v){ return InvDir(m, v - m.p); }
 
-// calibração: onde cada mão fica no guidão
-static void*    curVeh = nullptr;
-static float    onBike = 0;
-static int      samples = 0;
-static uint32_t lastFrame = 0xFFFFFFFF;
-static V3       grip[2];
-static Q        handQ[2];
-static void Reset(void* veh) { curVeh = veh; onBike = 0; samples = 0; }
+static float gripW, gripF, gripU;   // pegada em relação ao centro do guidão, em metros
 
 static void Hands(Skel& s, const Mat& body, const Mat& car, const Mat& bar) {
     const int ids[2][3] = { {B_LARM, B_LFORE, B_LHAND}, {B_RARM, B_RFORE, B_RHAND} };
     V3 barRight = InvDir(car, bar.r);
     float steer = atan2f(barRight.y, barRight.x);   // 0 = guidão reto
 
-    if (samples < 20) { // grava a pegada com o guidão reto
-        if (onBike < 1.f || fabsf(steer) > .04f) return;
-        for (int h = 0; h < 2; ++h) {
-            int hand = s.Find(ids[h][2]);
-            if (hand < 0) return;
-            V3 local = InvPoint(bar, Point(body, s.gp[hand]));
-            if (Len(local) > .9f) return;           // mão longe do guidão: espera
-            grip[h] = samples ? grip[h] + (local - grip[h]) * (1.f/(samples+1)) : local;
-            handQ[h] = s.gq[hand];
-        }
-        if (++samples == 20 && cfgLog) logger->Info("Guidao calibrado.");
-        return;
-    }
-
     int spine = s.Find(B_SPINE1);
-    V3 target[2];
+    V3 target[2]; Q anim[2];
     for (int h = 0; h < 2; ++h) {
-        float out = h == 0 ? -adjSide : adjSide;    // 0 = esquerda, 1 = direita
-        V3 adj = bar.u*adjUp + bar.f*adjFwd + bar.r*out;
-        target[h] = InvPoint(body, Point(bar, grip[h]) + adj);
+        int hand = s.Find(ids[h][2]);
+        if (hand < 0) return;
+        anim[h] = s.gq[hand];
+        float out = h == 0 ? -gripW : gripW;        // 0 = esquerda, 1 = direita
+        V3 world = bar.p + bar.r*out + bar.f*gripF + bar.u*gripU;  // preso ao guidão do modelo
+        target[h] = InvPoint(body, world);
     }
 
     // se o braço não alcança, o tronco acompanha um pouco
@@ -90,7 +71,7 @@ static void Hands(Skel& s, const Mat& body, const Mat& car, const Mat& bar) {
         if (a < 0 || b < 0 || c < 0) return;
         s.IK(a, b, c, target[h]);
         if (cfgHands) { // a mão gira junto com o guidão
-            Q want = Mul(Axis({0,0,1}, steer), handQ[h]);
+            Q want = Mul(Axis({0,0,1}, steer), anim[h]);
             s.Turn(c, NormQ(Mul(want, Inv(s.gq[c]))));
         }
     }
@@ -103,10 +84,7 @@ DECL_HOOKv(UpdateMatrices, void* hier)
     if (!clump || GetHierarchy(clump) != hier) { UpdateMatrices(hier); return; }
 
     void* veh = FindPlayerVehicle(-1, false);
-    if (!veh || *(uintptr_t*)veh != vtBike) { Reset(nullptr); UpdateMatrices(hier); return; }
-    if (veh != curVeh) Reset(veh);
-
-    if (*pFrame != lastFrame) { lastFrame = *pFrame; onBike += Clamp(*pTimeStep / 50.f, 0, .1f); }
+    if (!veh || *(uintptr_t*)veh != vtBike) { UpdateMatrices(hier); return; }
 
     void* vclump = *(void**)((char*)veh + 0x20);
     void* bar = vclump ? FrameByName(vclump, "handlebars") : nullptr;
@@ -227,9 +205,9 @@ extern "C" void OnModLoad()
     bool on  = cfg->Bind("Ativado", true, "Geral")->GetBool();
     cfgLog   = cfg->Bind("Log", false, "Geral")->GetBool();
     cfgHands = cfg->Bind("GirarMaos", true, "Geral")->GetBool();
-    adjUp    = cfg->Bind("AlturaMao", -0.12f, "Ajuste")->GetFloat();
-    adjFwd   = cfg->Bind("FrenteMao", 0.0f, "Ajuste")->GetFloat();
-    adjSide  = cfg->Bind("LarguraMao", 0.0f, "Ajuste")->GetFloat();
+    gripW    = cfg->Bind("PegadaLargura", 0.30f, "Maos")->GetFloat();
+    gripF    = cfg->Bind("PegadaFrente", -0.06f, "Maos")->GetFloat();
+    gripU    = cfg->Bind("PegadaAltura", 0.03f, "Maos")->GetFloat();
     levX     = cfg->Bind("PosicaoX", 0.70f, "Alavanca")->GetFloat();
     levY     = cfg->Bind("PosicaoY", 0.28f, "Alavanca")->GetFloat();
     levW     = cfg->Bind("Largura", 0.13f, "Alavanca")->GetFloat();
